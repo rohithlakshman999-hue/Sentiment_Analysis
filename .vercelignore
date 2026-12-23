@@ -1,0 +1,9 @@
+data/
+train.py
+main.py
+__pycache__/
+**/__pycache__/
+*.pyc
+.git/
+.venv/
+venv/

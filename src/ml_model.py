@@ -1,7 +1,10 @@
+from pathlib import Path
 import joblib
 
-model = joblib.load("model/sentiment_model.pkl")
-vectorizer = joblib.load("model/vectorizer.pkl")
+BASE_DIR = Path(__file__).resolve().parent.parent
+model = joblib.load(BASE_DIR / "model" / "sentiment_model.pkl")
+vectorizer = joblib.load(BASE_DIR / "model" / "vectorizer.pkl")
+
 
 def predict_sentiment(text):
     if not text:
@@ -16,11 +19,9 @@ def predict_sentiment(text):
 
     text_lower = text.lower()
 
-    # 🔥 smart rule for negatives
     if "not" in text_lower:
         return "Negative"
 
-    # 🔥 improved neutral logic
     if confidence < 0.55:
         return "Neutral"
 

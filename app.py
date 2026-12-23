@@ -1,152 +1,123 @@
-import streamlit as st
-import pandas as pd
-import matplotlib.pyplot as plt
-from wordcloud import WordCloud
+import io
+from pathlib import Path
+from typing import List
 
+import pandas as pd
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+
+from src.keywords import extract_keywords, extract_word_frequencies
+from src.ml_model import predict_sentiment
 from src.preprocess import clean_text
 from src.sentiment import analyze_text
-from src.keywords import extract_keywords
-from src.ml_model import predict_sentiment
 
-st.set_page_config(page_title="Sentiment Dashboard", layout="wide")
+BASE_DIR = Path(__file__).resolve().parent
+INDEX_FILE = BASE_DIR / "public" / "index.html"
 
-st.title("💬 Customer Sentiment Dashboard")
-st.markdown("Analyze customer feedback with AI insights 🚀")
+app = FastAPI(title="Customer Sentiment Dashboard")
 
-@st.cache_data
-def load_data(file):
-    return pd.read_csv(file)
 
-uploaded_file = st.file_uploader("Upload CSV", type=["csv"])
+class TextAnalysisRequest(BaseModel):
+    reviews: List[str]
 
-if uploaded_file:
 
-    df = load_data(uploaded_file)
+def _run_analysis(reviews: List[str]) -> dict:
+    df = pd.DataFrame({"review": reviews})
+    df = df.head(10000)
+    df["review"] = df["review"].astype(str).str.strip()
+    df = df[df["review"].ne("") & df["review"].ne("nan")]
 
-    if st.button("Start Analysis 🚀"):
+    if df.empty:
+        raise HTTPException(status_code=400, detail="No valid review rows found.")
 
-        with st.spinner("Processing... ⏳"):
+    df["cleaned"] = df["review"].apply(clean_text)
+    df["sentiment_vader"] = df["cleaned"].apply(lambda x: analyze_text(x)["label"])
+    df["sentiment_ml"] = df["cleaned"].apply(predict_sentiment)
+    df["match"] = df["sentiment_vader"] == df["sentiment_ml"]
 
-            df = df.head(10000)
-            df = df.iloc[:, 0:1]
-            df.columns = ['review']
-            df = df.dropna()
+    all_text = " ".join(df["cleaned"])
+    keywords = extract_keywords(all_text, top_n=8)
+    word_frequencies = extract_word_frequencies(all_text, top_n=40)
 
-            # -------- CLEAN -------- #
-            df['cleaned'] = df['review'].apply(clean_text)
+    total = int(len(df))
+    pos = int((df["sentiment_ml"] == "Positive").sum())
+    neg = int((df["sentiment_ml"] == "Negative").sum())
+    neu = int((df["sentiment_ml"] == "Neutral").sum())
+    agreement = round(float(df["match"].mean()) * 100, 2)
 
-            # -------- MODELS -------- #
-            df['sentiment_vader'] = df['cleaned'].apply(
-                lambda x: analyze_text(x)['label']
-            )
+    vader_counts = {
+        k: int(v)
+        for k, v in df["sentiment_vader"].value_counts().to_dict().items()
+    }
+    ml_counts = {
+        k: int(v)
+        for k, v in df["sentiment_ml"].value_counts().to_dict().items()
+    }
 
-            df['sentiment_ml'] = df['cleaned'].apply(predict_sentiment)
+    disagreements = (
+        df[df["match"] == False][["review", "sentiment_vader", "sentiment_ml"]]  # noqa: E712
+        .head(20)
+        .to_dict(orient="records")
+    )
 
-            df['match'] = df['sentiment_vader'] == df['sentiment_ml']
+    rows = (
+        df[["review", "cleaned", "sentiment_vader", "sentiment_ml", "match"]]
+        .head(2000)
+        .to_dict(orient="records")
+    )
 
-            # -------- KEYWORDS -------- #
-            all_text = " ".join(df['cleaned'])
-            keywords = extract_keywords(all_text)
+    return {
+        "total": total,
+        "positive": pos,
+        "negative": neg,
+        "neutral": neu,
+        "agreement": agreement,
+        "vader_counts": vader_counts,
+        "ml_counts": ml_counts,
+        "keywords": keywords,
+        "word_frequencies": word_frequencies,
+        "disagreements": disagreements,
+        "rows": rows,
+    }
 
-        st.success("Analysis Completed ✅")
 
-        # -------- METRICS -------- #
-        pos = (df['sentiment_ml'] == "Positive").sum()
-        neg = (df['sentiment_ml'] == "Negative").sum()
-        neu = (df['sentiment_ml'] == "Neutral").sum()
+@app.get("/")
+def serve_home():
+    if not INDEX_FILE.exists():
+        raise HTTPException(status_code=404, detail="Frontend not found.")
+    return FileResponse(INDEX_FILE)
 
-        col1, col2, col3, col4 = st.columns(4)
-        col1.metric("Total Reviews", len(df))
-        col2.metric("Positive", pos)
-        col3.metric("Negative", neg)
-        col4.metric("Neutral", neu)
 
-        # -------- AGREEMENT -------- #
-        st.subheader("📊 Model Agreement")
-        agreement = df['match'].mean()
-        st.write(f"Agreement: {agreement*100:.2f}%")
+@app.get("/api/health")
+def health():
+    return {"status": "ok"}
 
-        # -------- DISAGREEMENT -------- #
-        st.subheader("⚠️ Disagreement Cases")
-        st.dataframe(
-            df[df['match'] == False][
-                ['review','sentiment_vader','sentiment_ml']
-            ].head(10)
+
+@app.post("/api/analyze")
+async def analyze_csv(file: UploadFile = File(...)):
+    if not file.filename or not file.filename.lower().endswith(".csv"):
+        raise HTTPException(status_code=400, detail="Please upload a valid .csv file.")
+
+    content = await file.read()
+    if len(content) > 4_400_000:
+        raise HTTPException(
+            status_code=413,
+            detail="CSV exceeds 4.4 MB limit for serverless request bodies.",
         )
 
-        # -------- FILTER -------- #
-        st.subheader("🔍 Filter Reviews")
+    try:
+        df = pd.read_csv(io.BytesIO(content))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to parse CSV: {exc}") from exc
 
-        selected = st.selectbox(
-            "Select Sentiment",
-            ["All","Positive","Negative","Neutral"]
-        )
+    if df.empty or df.shape[1] < 1:
+        raise HTTPException(status_code=400, detail="CSV file is empty.")
 
-        if selected != "All":
-            filtered_df = df[df['sentiment_ml'] == selected]
-        else:
-            filtered_df = df
+    reviews = df.iloc[:10000, 0].dropna().astype(str).tolist()
+    return _run_analysis(reviews)
 
-        st.dataframe(filtered_df.head(10))
 
-        # -------- COMPARISON GRAPHS 🔥 -------- #
-        st.subheader("📊 Model Comparison")
-
-        colA, colB = st.columns(2)
-
-        with colA:
-            st.markdown("### 🔵 VADER")
-            vader_counts = df['sentiment_vader'].value_counts()
-            st.bar_chart(vader_counts)
-
-        with colB:
-            st.markdown("### 🟢 ML Model")
-            ml_counts = df['sentiment_ml'].value_counts()
-            st.bar_chart(ml_counts)
-
-        # -------- PIE CHART -------- #
-        st.subheader("🥧 Pie Comparison")
-
-        col1, col2 = st.columns(2)
-
-        with col1:
-            fig1, ax1 = plt.subplots()
-            ax1.pie(vader_counts, labels=vader_counts.index, autopct='%1.1f%%')
-            st.pyplot(fig1)
-
-        with col2:
-            fig2, ax2 = plt.subplots()
-            ax2.pie(ml_counts, labels=ml_counts.index, autopct='%1.1f%%')
-            st.pyplot(fig2)
-
-        # -------- WORD CLOUD -------- #
-        st.subheader("☁️ Word Cloud")
-
-        wc = WordCloud(width=800, height=400, background_color='white').generate(all_text)
-        st.image(wc.to_array())
-
-        # -------- KEYWORDS -------- #
-        st.subheader("🔑 Keywords")
-        st.write(keywords)
-
-        # -------- SUMMARY -------- #
-        st.subheader("🧠 Summary")
-
-        total = len(df)
-
-        if pos > neg:
-            st.success(f"{(pos/total)*100:.1f}% customers satisfied")
-        elif neg > pos:
-            st.error(f"{(neg/total)*100:.1f}% negative feedback")
-        else:
-            st.warning("Mixed sentiment")
-
-        # -------- DOWNLOAD -------- #
-        csv = df.to_csv(index=False).encode('utf-8')
-
-        st.download_button(
-            "📥 Download Results",
-            data=csv,   
-            file_name="sentiment_analysis.csv",
-            mime="text/csv"
-        )
+@app.post("/api/analyze-text")
+def analyze_text_list(payload: TextAnalysisRequest):
+    return _run_analysis(payload.reviews)
